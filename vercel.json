@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/imdb/:path*",
+      "destination": "https://v3.sg.media-imdb.com/:path*"
+    }
+  ]
+}
