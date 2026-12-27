@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Clapperboard,
   Download,
   Film,
   Heart,
@@ -160,12 +159,16 @@ export const App: React.FC = () => {
       <header className="app-header">
         <div className="app-header-inner">
           <div className="brand">
-            <div className="brand-icon">
-              <Clapperboard size={20} />
+            <div className="brand-logo-wrap">
+              <img
+                src="/logo.jpeg"
+                alt="Luane Filmes"
+                className="brand-logo-img"
+              />
             </div>
             <div className="brand-text">
               <h1 className="brand-title">
-                Nosso Cinema <Heart size={14} className="brand-heart" />
+                Luane Filmes <Heart size={14} className="brand-heart" />
               </h1>
               <span className="brand-sub">Tier List & Catálogo do Casal</span>
             </div>
@@ -226,6 +229,22 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="app-main">
+        <section className="cinema-hero-banner">
+          <img
+            src="/logo.jpeg"
+            alt="Luane Filmes no cinema"
+            className="cinema-hero-bg"
+          />
+          <div className="cinema-hero-scrim" />
+          <div className="cinema-hero-content">
+            <span className="cinema-hero-kicker">Nosso Diário de Cinema</span>
+            <h2 className="cinema-hero-title">Luane Filmes</h2>
+            <p className="cinema-hero-desc">
+              {movies.length} filmes registrados • Monte tier lists, salve notas e guarde cada sessão juntos.
+            </p>
+          </div>
+        </section>
+
         {activeTab === 'tierlist' ? (
           <TierListView
             movies={movies}
