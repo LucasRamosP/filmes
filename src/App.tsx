@@ -1,9 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Cloud,
+  CloudOff,
   Download,
   Film,
   Heart,
+  Loader2,
   Plus,
+  RefreshCw,
   Trophy,
   Upload,
 } from 'lucide-react';
@@ -14,31 +18,69 @@ import {
   TierConfig,
   TierGrade,
 } from './types';
+import { INITIAL_MOVIES } from './data/initialMovies';
 import {
   BackupPayload,
   exportBackupJson,
+  hasStoredLocalMovies,
   loadMovies,
   loadSavedTierLists,
   loadTiers,
+  normalizeMoviesList,
+  normalizeSavedTierLists,
+  normalizeTiersList,
   saveMovies,
   saveSavedTierLists,
   saveTiers,
 } from './utils/storage';
 import { generateId } from './utils/helpers';
+import {
+  CloudAppState,
+  fetchCloudState,
+  saveCloudState,
+} from './services/cloudSync';
 import { TierListView } from './components/TierListView';
 import { CatalogView } from './components/CatalogView';
 import { MovieFormModal } from './components/MovieFormModal';
 import { MovieDetailModal } from './components/MovieDetailModal';
 
 type ActiveTab = 'tierlist' | 'catalog';
+type SyncStatus = 'loading' | 'synced' | 'saving' | 'offline';
+
+function isDifferentFromInitial(
+  movies: Movie[],
+  savedLists: SavedTierList[]
+): boolean {
+  if (savedLists.length > 0) return true;
+  if (movies.length !== INITIAL_MOVIES.length) return true;
+  const initialIds = new Set(INITIAL_MOVIES.map((m) => m.id));
+  for (const m of movies) {
+    if (!initialIds.has(m.id)) return true;
+    if (m.ratingHistory && m.ratingHistory.length > 0) return true;
+  }
+  return false;
+}
+
+function getMovieIdsSignature(movies: Movie[]): string {
+  return movies
+    .map((m) => `${m.id}:${m.title}:${m.ratingHistory?.length ?? 0}`)
+    .sort()
+    .join('|');
+}
 
 export const App: React.FC = () => {
+  const hadLocalOnBootRef = useRef<boolean>(hasStoredLocalMovies());
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('tierlist');
   const [movies, setMovies] = useState<Movie[]>(() => loadMovies());
   const [tiers, setTiers] = useState<TierConfig[]>(() => loadTiers());
   const [savedTierLists, setSavedTierLists] = useState<SavedTierList[]>(() =>
     loadSavedTierLists()
   );
+
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('loading');
+  const [pendingCloudConflict, setPendingCloudConflict] =
+    useState<CloudAppState | null>(null);
 
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingMovie, setEditingMovie] = useState<Movie | null>(null);
@@ -47,6 +89,28 @@ export const App: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((curr) => (curr === msg ? null : curr));
+    }, 4000);
+  }, []);
+
+  const persistToCloud = useCallback(
+    async (
+      nextMovies: Movie[],
+      nextTiers: TierConfig[],
+      nextSavedLists: SavedTierList[]
+    ) => {
+      setSyncStatus('saving');
+      const res = await saveCloudState(nextMovies, nextTiers, nextSavedLists);
+      setSyncStatus(res.ok ? 'synced' : 'offline');
+      return res.ok;
+    },
+    []
+  );
+
+  // Mirror state locally on every change (offline safety)
   useEffect(() => {
     saveMovies(movies);
   }, [movies]);
@@ -59,34 +123,145 @@ export const App: React.FC = () => {
     saveSavedTierLists(savedTierLists);
   }, [savedTierLists]);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((curr) => (curr === msg ? null : curr));
-    }, 4000);
+  // Hydrate / sync with Vercel Blob cloud on startup
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initCloudSync() {
+      const localMovies = loadMovies();
+      const localTiers = loadTiers();
+      const localLists = loadSavedTierLists();
+      const localIsCustomized =
+        hadLocalOnBootRef.current &&
+        isDifferentFromInitial(localMovies, localLists);
+
+      const res = await fetchCloudState();
+      if (cancelled) return;
+
+      if (!res.available) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      if (res.exists && res.data) {
+        const cloudMovies = normalizeMoviesList(res.data.movies ?? []);
+        const cloudTiers = normalizeTiersList(res.data.tiers ?? []);
+        const cloudLists = normalizeSavedTierLists(
+          res.data.savedTierLists ?? []
+        );
+
+        const localDiffersFromCloud =
+          getMovieIdsSignature(localMovies) !==
+            getMovieIdsSignature(cloudMovies) ||
+          localLists.length !== cloudLists.length;
+
+        if (localIsCustomized && localDiffersFromCloud) {
+          // Protect customized local data (e.g., from an older origin) — ask before overwriting!
+          setPendingCloudConflict({
+            movies: cloudMovies,
+            tiers: cloudTiers,
+            savedTierLists: cloudLists,
+            updatedAt: res.data.updatedAt,
+          });
+          setSyncStatus('synced');
+          return;
+        }
+
+        setMovies(cloudMovies);
+        setTiers(cloudTiers);
+        setSavedTierLists(cloudLists);
+        setSyncStatus('synced');
+      } else {
+        // Cloud has no saved state yet
+        if (localIsCustomized) {
+          // Auto-backup existing customized local data into the cloud!
+          const ok = await persistToCloud(localMovies, localTiers, localLists);
+          if (!cancelled && ok) {
+            showToast('Seus filmes e notas foram sincronizados na nuvem!');
+          }
+        } else {
+          setSyncStatus('synced');
+        }
+      }
+    }
+
+    initCloudSync();
+    return () => {
+      cancelled = true;
+    };
+  }, [persistToCloud, showToast]);
+
+  const handleManualRefreshCloud = async () => {
+    setSyncStatus('loading');
+    const res = await fetchCloudState();
+    if (!res.available) {
+      setSyncStatus('offline');
+      showToast('Sem conexão com a nuvem agora (usando dados locais).');
+      return;
+    }
+    if (res.exists && res.data) {
+      const cloudMovies = normalizeMoviesList(res.data.movies ?? []);
+      const cloudTiers = normalizeTiersList(res.data.tiers ?? []);
+      const cloudLists = normalizeSavedTierLists(res.data.savedTierLists ?? []);
+      setMovies(cloudMovies);
+      setTiers(cloudTiers);
+      setSavedTierLists(cloudLists);
+      setPendingCloudConflict(null);
+      setSyncStatus('synced');
+      showToast('Catálogo sincronizado com a nuvem!');
+    } else {
+      setSyncStatus('synced');
+      showToast('Nuvem conectada! Salve qualquer alteração para sincronizar.');
+    }
+  };
+
+  const handlePushLocalToCloud = async () => {
+    const ok = await persistToCloud(movies, tiers, savedTierLists);
+    setPendingCloudConflict(null);
+    if (ok) {
+      showToast('Dados deste navegador recuperados e salvos na nuvem!');
+    } else {
+      showToast('Erro ao salvar na nuvem. Tente novamente.');
+    }
+  };
+
+  const handleUseCloudVersion = () => {
+    if (!pendingCloudConflict) return;
+    setMovies(pendingCloudConflict.movies);
+    setTiers(pendingCloudConflict.tiers);
+    setSavedTierLists(pendingCloudConflict.savedTierLists);
+    setPendingCloudConflict(null);
+    showToast('Dados atualizados a partir da nuvem!');
+  };
+
+  const handleUpdateTiers = (nextTiers: TierConfig[]) => {
+    setTiers(nextTiers);
+    void persistToCloud(movies, nextTiers, savedTierLists);
   };
 
   const handleSaveMovie = (movie: Movie) => {
-    setMovies((prev) => {
-      const exists = prev.some((m) => m.id === movie.id);
-      if (exists) {
-        return prev.map((m) => (m.id === movie.id ? movie : m));
-      }
-      return [movie, ...prev];
-    });
+    const exists = movies.some((m) => m.id === movie.id);
+    const nextMovies = exists
+      ? movies.map((m) => (m.id === movie.id ? movie : m))
+      : [movie, ...movies];
+
+    setMovies(nextMovies);
     setIsFormOpen(false);
     setEditingMovie(null);
+    void persistToCloud(nextMovies, tiers, savedTierLists);
     showToast(
       editingMovie
-        ? `"${movie.title}" atualizado!`
-        : `"${movie.title}" adicionado ao catálogo!`
+        ? `"${movie.title}" atualizado e salvo na nuvem!`
+        : `"${movie.title}" adicionado e salvo na nuvem!`
     );
   };
 
   const handleDeleteMovie = (movieId: string) => {
     const target = movies.find((m) => m.id === movieId);
-    setMovies((prev) => prev.filter((m) => m.id !== movieId));
+    const nextMovies = movies.filter((m) => m.id !== movieId);
+    setMovies(nextMovies);
     if (selectedMovieId === movieId) setSelectedMovieId(null);
+    void persistToCloud(nextMovies, tiers, savedTierLists);
     if (target) showToast(`"${target.title}" removido do catálogo.`);
   };
 
@@ -94,41 +269,44 @@ export const App: React.FC = () => {
     tierList: SavedTierList,
     assignments: Record<string, { grade: TierGrade; label: string }>
   ) => {
-    setSavedTierLists((prev) => [tierList, ...prev]);
+    const nextSavedLists = [tierList, ...savedTierLists];
+    const nextMovies = movies.map((movie) => {
+      const assigned = assignments[movie.id];
+      if (!assigned) return movie;
 
-    setMovies((prev) =>
-      prev.map((movie) => {
-        const assigned = assignments[movie.id];
-        if (!assigned) return movie;
+      const newEntry: RatingHistoryEntry = {
+        id: generateId('rate'),
+        grade: assigned.grade,
+        tierLabel: assigned.label,
+        tierListId: tierList.id,
+        tierListName: tierList.name,
+        scope: tierList.scope,
+        savedAt: tierList.savedAt,
+      };
 
-        const newEntry: RatingHistoryEntry = {
-          id: generateId('rate'),
-          grade: assigned.grade,
-          tierLabel: assigned.label,
-          tierListId: tierList.id,
-          tierListName: tierList.name,
-          scope: tierList.scope,
-          savedAt: tierList.savedAt,
-        };
+      return {
+        ...movie,
+        ratingHistory: [...movie.ratingHistory, newEntry],
+      };
+    });
 
-        return {
-          ...movie,
-          ratingHistory: [...movie.ratingHistory, newEntry],
-        };
-      })
-    );
+    setSavedTierLists(nextSavedLists);
+    setMovies(nextMovies);
+    void persistToCloud(nextMovies, tiers, nextSavedLists);
 
     const count = Object.keys(assignments).length;
     setActiveTab('catalog');
     showToast(
-      `Tier List "${tierList.name}" salva! ${count} ${
+      `Tier List "${tierList.name}" salva na nuvem! ${count} ${
         count === 1 ? 'filme atualizado' : 'filmes atualizados'
-      } no catálogo.`
+      }.`
     );
   };
 
   const handleDeleteSavedTierList = (id: string) => {
-    setSavedTierLists((prev) => prev.filter((t) => t.id !== id));
+    const nextSavedLists = savedTierLists.filter((t) => t.id !== id);
+    setSavedTierLists(nextSavedLists);
+    void persistToCloud(movies, tiers, nextSavedLists);
     showToast('Registro da tier list removido.');
   };
 
@@ -139,10 +317,22 @@ export const App: React.FC = () => {
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result)) as BackupPayload;
-        if (Array.isArray(parsed.movies)) setMovies(parsed.movies);
-        if (Array.isArray(parsed.tiers)) setTiers(parsed.tiers);
-        if (Array.isArray(parsed.savedTierLists)) setSavedTierLists(parsed.savedTierLists);
-        showToast('Backup importado com sucesso!');
+        const nextMovies = Array.isArray(parsed.movies)
+          ? normalizeMoviesList(parsed.movies)
+          : movies;
+        const nextTiers = Array.isArray(parsed.tiers)
+          ? normalizeTiersList(parsed.tiers)
+          : tiers;
+        const nextSavedLists = Array.isArray(parsed.savedTierLists)
+          ? normalizeSavedTierLists(parsed.savedTierLists)
+          : savedTierLists;
+
+        setMovies(nextMovies);
+        setTiers(nextTiers);
+        setSavedTierLists(nextSavedLists);
+        setPendingCloudConflict(null);
+        void persistToCloud(nextMovies, nextTiers, nextSavedLists);
+        showToast('Backup importado e salvo na nuvem com sucesso!');
       } catch {
         alert('Arquivo de backup inválido.');
       }
@@ -194,6 +384,30 @@ export const App: React.FC = () => {
 
           <div className="header-actions">
             <button
+              type="button"
+              className={`sync-pill sync-${syncStatus}`}
+              onClick={handleManualRefreshCloud}
+              title="Clique para sincronizar com a nuvem"
+            >
+              {syncStatus === 'loading' || syncStatus === 'saving' ? (
+                <Loader2 size={14} className="sync-spin" />
+              ) : syncStatus === 'synced' ? (
+                <Cloud size={14} />
+              ) : (
+                <CloudOff size={14} />
+              )}
+              <span className="hide-sm">
+                {syncStatus === 'loading'
+                  ? 'Carregando...'
+                  : syncStatus === 'saving'
+                  ? 'Salvando...'
+                  : syncStatus === 'synced'
+                  ? 'Nuvem'
+                  : 'Local'}
+              </span>
+            </button>
+
+            <button
               className="btn btn-primary btn-sm"
               onClick={() => {
                 setEditingMovie(null);
@@ -229,6 +443,35 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="app-main">
+        {pendingCloudConflict && (
+          <div className="recovery-banner">
+            <div className="recovery-banner-text">
+              <strong>Dados locais encontrados neste navegador!</strong>
+              <span>
+                Este navegador tem {movies.length} filmes salvos localmente,
+                enquanto a nuvem tem {pendingCloudConflict.movies.length} filmes.
+                Deseja enviar os dados deste navegador para a nuvem?
+              </span>
+            </div>
+            <div className="recovery-banner-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handlePushLocalToCloud}
+              >
+                <Cloud size={15} /> Enviar para a nuvem (Recuperar)
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleUseCloudVersion}
+              >
+                <RefreshCw size={14} /> Usar versão da nuvem
+              </button>
+            </div>
+          </div>
+        )}
+
         <section className="cinema-hero-banner">
           <img
             src="/logo.jpeg"
@@ -250,7 +493,7 @@ export const App: React.FC = () => {
             movies={movies}
             tiers={tiers}
             savedTierLists={savedTierLists}
-            onUpdateTiers={setTiers}
+            onUpdateTiers={handleUpdateTiers}
             onSaveTierList={handleSaveTierList}
             onDeleteSavedTierList={handleDeleteSavedTierList}
           />

@@ -10,22 +10,76 @@ const KEYS = {
 
 const VALID_GRADES: TierGrade[] = ['S', 'A', 'B', 'F'];
 
+export function hasStoredLocalMovies(): boolean {
+  try {
+    return localStorage.getItem(KEYS.MOVIES) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeMoviesList(list: Movie[]): Movie[] {
+  return list.map((m: Movie) => ({
+    ...m,
+    ratingHistory: Array.isArray(m.ratingHistory)
+      ? m.ratingHistory.map((entry) => ({
+          ...entry,
+          grade: normalizeGrade(entry.grade),
+        }))
+      : [],
+  }));
+}
+
+export function normalizeTiersList(list: Array<TierConfig & { grade: string }>): TierConfig[] {
+  const isAlready4Tiers =
+    list.length === 4 && VALID_GRADES.every((g, i) => list[i]?.grade === g);
+  if (isAlready4Tiers) {
+    return list as TierConfig[];
+  }
+  const byGrade = Object.fromEntries(list.map((t) => [t.grade, t]));
+  return DEFAULT_TIERS.map((def) => {
+    if (def.grade === 'B' && byGrade['C']) {
+      return { ...def, label: byGrade['C'].label, description: byGrade['C'].description };
+    }
+    if (byGrade[def.grade] && def.grade !== 'B') {
+      return {
+        ...def,
+        label: byGrade[def.grade].label,
+        description: byGrade[def.grade].description,
+      };
+    }
+    return def;
+  });
+}
+
+export function normalizeSavedTierLists(list: SavedTierList[]): SavedTierList[] {
+  return list.map((item) => {
+    const grouped: Record<TierGrade, string[]> = { S: [], A: [], B: [], F: [] };
+    const meta: Partial<Record<TierGrade, { label: string; color: string }>> = {};
+    for (const t of item.tiers ?? []) {
+      const g = normalizeGrade(t.grade);
+      grouped[g].push(...(t.movieIds ?? []));
+      if (!meta[g]) meta[g] = { label: t.label, color: t.color };
+    }
+    return {
+      ...item,
+      tiers: DEFAULT_TIERS.map((def) => ({
+        grade: def.grade,
+        label: meta[def.grade]?.label ?? def.label,
+        color: meta[def.grade]?.color ?? def.color,
+        movieIds: Array.from(new Set(grouped[def.grade])),
+      })),
+    };
+  });
+}
+
 export function loadMovies(): Movie[] {
   try {
     const raw = localStorage.getItem(KEYS.MOVIES);
     if (!raw) return INITIAL_MOVIES;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      // Preserve every single movie (including user-added ones) and safely normalize legacy grades
-      return parsed.map((m: Movie) => ({
-        ...m,
-        ratingHistory: Array.isArray(m.ratingHistory)
-          ? m.ratingHistory.map((entry) => ({
-              ...entry,
-              grade: normalizeGrade(entry.grade),
-            }))
-          : [],
-      }));
+    if (Array.isArray(parsed)) {
+      return normalizeMoviesList(parsed);
     }
     return INITIAL_MOVIES;
   } catch {
@@ -43,28 +97,7 @@ export function loadTiers(): TierConfig[] {
     if (!raw) return DEFAULT_TIERS;
     const parsed = JSON.parse(raw) as Array<TierConfig & { grade: string }>;
     if (Array.isArray(parsed) && parsed.length > 0) {
-      // Check if it's already the 4-tier layout (S, A, B, F)
-      const isAlready4Tiers =
-        parsed.length === 4 &&
-        VALID_GRADES.every((g, i) => parsed[i]?.grade === g);
-      if (isAlready4Tiers) {
-        return parsed as TierConfig[];
-      }
-      // Migrate from old 6-tier layout while keeping custom labels on S, A, F if edited
-      const byGrade = Object.fromEntries(parsed.map((t) => [t.grade, t]));
-      return DEFAULT_TIERS.map((def) => {
-        if (def.grade === 'B' && byGrade['C']) {
-          return { ...def, label: byGrade['C'].label, description: byGrade['C'].description };
-        }
-        if (byGrade[def.grade] && def.grade !== 'B') {
-          return {
-            ...def,
-            label: byGrade[def.grade].label,
-            description: byGrade[def.grade].description,
-          };
-        }
-        return def;
-      });
+      return normalizeTiersList(parsed);
     }
     return DEFAULT_TIERS;
   } catch {
@@ -82,24 +115,7 @@ export function loadSavedTierLists(): SavedTierList[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((list: SavedTierList) => {
-      const grouped: Record<TierGrade, string[]> = { S: [], A: [], B: [], F: [] };
-      const meta: Partial<Record<TierGrade, { label: string; color: string }>> = {};
-      for (const t of list.tiers ?? []) {
-        const g = normalizeGrade(t.grade);
-        grouped[g].push(...(t.movieIds ?? []));
-        if (!meta[g]) meta[g] = { label: t.label, color: t.color };
-      }
-      return {
-        ...list,
-        tiers: DEFAULT_TIERS.map((def) => ({
-          grade: def.grade,
-          label: meta[def.grade]?.label ?? def.label,
-          color: meta[def.grade]?.color ?? def.color,
-          movieIds: Array.from(new Set(grouped[def.grade])),
-        })),
-      };
-    });
+    return normalizeSavedTierLists(parsed);
   } catch {
     return [];
   }

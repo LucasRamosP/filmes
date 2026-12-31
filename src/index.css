@@ -238,6 +238,90 @@ select {
   gap: 8px;
 }
 
+.sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sync-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.sync-synced {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.28);
+  background: rgba(52, 211, 153, 0.08);
+}
+
+.sync-saving,
+.sync-loading {
+  color: var(--accent-gold);
+  border-color: rgba(245, 184, 46, 0.3);
+}
+
+.sync-offline {
+  color: var(--text-muted);
+}
+
+@keyframes syncRotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.sync-spin {
+  animation: syncRotate 1s linear infinite;
+}
+
+.recovery-banner {
+  background: linear-gradient(135deg, rgba(245, 184, 46, 0.14), rgba(20, 23, 33, 0.96));
+  border: 1px solid rgba(245, 184, 46, 0.5);
+  border-radius: var(--radius-md);
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.recovery-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.recovery-banner-text strong {
+  font-size: 0.94rem;
+  color: var(--accent-gold);
+}
+
+.recovery-banner-text span {
+  font-size: 0.82rem;
+  color: var(--text-primary);
+}
+
+.recovery-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .app-main {
   max-width: 1360px;
   width: 100%;

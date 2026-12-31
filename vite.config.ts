@@ -10,6 +10,10 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api\/imdb/, ''),
       },
+      '/api/data': {
+        target: 'https://luane-filmes.vercel.app',
+        changeOrigin: true,
+      },
     },
   },
 });
