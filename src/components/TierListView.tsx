@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Edit2,
@@ -78,6 +78,24 @@ export const TierListView: React.FC<TierListViewProps> = ({
   const [draggedMovieId, setDraggedMovieId] = useState<string | null>(null);
   const [dragOverZone, setDragOverZone] = useState<TierGrade | 'pool' | null>(null);
   const [selectedPosterId, setSelectedPosterId] = useState<string | null>(null);
+
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const dragOverZoneRef = useRef<TierGrade | 'pool' | null>(null);
+  const justDraggedRef = useRef(false);
+  const dragSessionRef = useRef<{
+    movieId: string;
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    clientX: number;
+    clientY: number;
+    offsetX: number;
+    offsetY: number;
+    active: boolean;
+    longPressTimer: number | null;
+    rafId: number | null;
+  } | null>(null);
 
   const [editingGrade, setEditingGrade] = useState<TierGrade | null>(null);
   const [editLabel, setEditLabel] = useState('');
@@ -176,7 +194,7 @@ export const TierListView: React.FC<TierListViewProps> = ({
 
   const rankedCount = placedIds.size;
 
-  const moveMovieTo = (movieId: string, target: TierGrade | 'pool') => {
+  const moveMovieTo = useCallback((movieId: string, target: TierGrade | 'pool') => {
     setBoard((prev) => {
       const next: BoardState = {
         S: prev.S.filter((id) => id !== movieId),
@@ -189,6 +207,233 @@ export const TierListView: React.FC<TierListViewProps> = ({
       }
       return next;
     });
+  }, []);
+
+  const detectDropZone = useCallback((clientX: number, clientY: number): TierGrade | 'pool' | null => {
+    const els = document.elementsFromPoint(clientX, clientY);
+    for (const el of els) {
+      const zone = (el as HTMLElement).dataset?.dropZone;
+      if (zone === 'S' || zone === 'A' || zone === 'B' || zone === 'F' || zone === 'pool') {
+        return zone;
+      }
+    }
+    return null;
+  }, []);
+
+  const updateGhostPosition = useCallback((clientX: number, clientY: number, offsetX: number, offsetY: number) => {
+    if (ghostRef.current) {
+      ghostRef.current.style.transform = `translate3d(${clientX - offsetX}px, ${clientY - offsetY}px, 0) scale(1.06)`;
+    }
+  }, []);
+
+  // Cleanup any active drag on unmount
+  useEffect(() => {
+    return () => {
+      const s = dragSessionRef.current;
+      if (s?.longPressTimer) window.clearTimeout(s.longPressTimer);
+      if (s?.rafId) window.cancelAnimationFrame(s.rafId);
+      document.body.classList.remove('is-dragging-poster');
+      document.body.style.touchAction = '';
+    };
+  }, []);
+
+  // Position ghost immediately on the frame it mounts
+  useEffect(() => {
+    const s = dragSessionRef.current;
+    if (draggedMovieId && s?.active) {
+      updateGhostPosition(s.clientX, s.clientY, s.offsetX, s.offsetY);
+    }
+  }, [draggedMovieId, updateGhostPosition]);
+
+  const handleTilePointerDown = (e: React.PointerEvent<HTMLDivElement>, movieId: string) => {
+    // Only primary mouse button or touch/pen
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const isTouch = e.pointerType === 'touch';
+
+    const session = {
+      movieId,
+      pointerId: e.pointerId,
+      pointerType: e.pointerType,
+      startX: e.clientX,
+      startY: e.clientY,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      offsetX: e.clientX - rect.left,
+      offsetY: e.clientY - rect.top,
+      active: false,
+      longPressTimer: null as number | null,
+      rafId: null as number | null,
+    };
+
+    dragSessionRef.current = session;
+
+    const setZoneIfChanged = (zone: TierGrade | 'pool' | null) => {
+      if (dragOverZoneRef.current !== zone) {
+        dragOverZoneRef.current = zone;
+        setDragOverZone(zone);
+      }
+    };
+
+    const runAutoScrollLoop = () => {
+      const curr = dragSessionRef.current;
+      if (!curr || !curr.active) return;
+
+      const vh = window.innerHeight;
+      const topThreshold = Math.min(140, vh * 0.22);
+      const bottomThreshold = Math.min(130, vh * 0.2);
+
+      let delta = 0;
+      if (curr.clientY < topThreshold) {
+        const ratio = Math.min(1, (topThreshold - curr.clientY) / topThreshold);
+        delta = -Math.max(3, Math.pow(ratio, 1.35) * 20);
+      } else if (curr.clientY > vh - bottomThreshold) {
+        const ratio = Math.min(1, (curr.clientY - (vh - bottomThreshold)) / bottomThreshold);
+        delta = Math.max(3, Math.pow(ratio, 1.35) * 20);
+      }
+
+      if (delta !== 0) {
+        window.scrollBy(0, delta);
+        setZoneIfChanged(detectDropZone(curr.clientX, curr.clientY));
+      }
+
+      curr.rafId = window.requestAnimationFrame(runAutoScrollLoop);
+    };
+
+    const activateDrag = () => {
+      const curr = dragSessionRef.current;
+      if (!curr || curr.active) return;
+      curr.active = true;
+      setSelectedPosterId(null);
+      setDraggedMovieId(curr.movieId);
+      document.body.classList.add('is-dragging-poster');
+      if (curr.pointerType === 'touch') {
+        document.body.style.touchAction = 'none';
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          try {
+            navigator.vibrate(18);
+          } catch {
+            // ignore unsupported vibration
+          }
+        }
+      }
+      setZoneIfChanged(detectDropZone(curr.clientX, curr.clientY));
+      curr.rafId = window.requestAnimationFrame(runAutoScrollLoop);
+    };
+
+    const cleanup = (commitDrop: boolean) => {
+      const curr = dragSessionRef.current;
+      if (!curr) return;
+
+      if (curr.longPressTimer) window.clearTimeout(curr.longPressTimer);
+      if (curr.rafId) window.cancelAnimationFrame(curr.rafId);
+
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('keydown', onKeyDown);
+
+      document.body.classList.remove('is-dragging-poster');
+      document.body.style.touchAction = '';
+
+      if (curr.active) {
+        if (commitDrop) {
+          const dropZone = detectDropZone(curr.clientX, curr.clientY) ?? dragOverZoneRef.current;
+          if (dropZone) {
+            moveMovieTo(curr.movieId, dropZone);
+          }
+        }
+        justDraggedRef.current = true;
+        window.setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 120);
+      }
+
+      dragSessionRef.current = null;
+      dragOverZoneRef.current = null;
+      setDraggedMovieId(null);
+      setDragOverZone(null);
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const curr = dragSessionRef.current;
+      if (!curr || ev.pointerId !== curr.pointerId) return;
+
+      curr.clientX = ev.clientX;
+      curr.clientY = ev.clientY;
+
+      const dist = Math.hypot(ev.clientX - curr.startX, ev.clientY - curr.startY);
+
+      if (!curr.active) {
+        if (curr.pointerType === 'touch') {
+          // If the user moves finger before long-press finishes, they want to scroll normally
+          if (dist > 9) {
+            cleanup(false);
+          }
+          return;
+        }
+        // Mouse/pen: start drag right after a small 6px threshold
+        if (dist >= 6) {
+          activateDrag();
+        }
+      }
+
+      if (curr.active) {
+        updateGhostPosition(curr.clientX, curr.clientY, curr.offsetX, curr.offsetY);
+        setZoneIfChanged(detectDropZone(curr.clientX, curr.clientY));
+      }
+    };
+
+    const onTouchMove = (ev: TouchEvent) => {
+      const curr = dragSessionRef.current;
+      if (curr?.active) {
+        // Prevent browser from hijacking drag once long-press drag is active; auto-scroll handles scrolling
+        ev.preventDefault();
+      }
+    };
+
+    const onScroll = () => {
+      const curr = dragSessionRef.current;
+      if (curr?.active) {
+        setZoneIfChanged(detectDropZone(curr.clientX, curr.clientY));
+      }
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      const curr = dragSessionRef.current;
+      if (!curr || ev.pointerId !== curr.pointerId) return;
+      curr.clientX = ev.clientX;
+      curr.clientY = ev.clientY;
+      cleanup(true);
+    };
+
+    const onPointerCancel = (ev: PointerEvent) => {
+      const curr = dragSessionRef.current;
+      if (!curr || ev.pointerId !== curr.pointerId) return;
+      cleanup(false);
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        cleanup(false);
+      }
+    };
+
+    if (isTouch) {
+      session.longPressTimer = window.setTimeout(() => {
+        activateDrag();
+      }, 200);
+    }
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('keydown', onKeyDown);
   };
 
   const handleLoadCurrentGrades = () => {
@@ -289,6 +534,22 @@ export const TierListView: React.FC<TierListViewProps> = ({
     setShowSavedDrawer(false);
   };
 
+  const selectedMovieForDock = useMemo(() => {
+    if (!selectedPosterId) return null;
+    const movie = movieMap[selectedPosterId];
+    if (!movie) return null;
+    let currentGrade: TierGrade | 'pool' = 'pool';
+    for (const g of ['S', 'A', 'B', 'F'] as TierGrade[]) {
+      if (board[g].includes(movie.id)) {
+        currentGrade = g;
+        break;
+      }
+    }
+    return { movie, currentGrade };
+  }, [selectedPosterId, movieMap, board]);
+
+  const draggedMovie = draggedMovieId ? movieMap[draggedMovieId] : null;
+
   const renderPosterTile = (movie: Movie, currentGrade: TierGrade | 'pool') => {
     const isSelected = selectedPosterId === movie.id;
     const latest = getLatestRating(movie);
@@ -299,18 +560,14 @@ export const TierListView: React.FC<TierListViewProps> = ({
         className={`tier-poster-tile ${isSelected ? 'is-selected' : ''} ${
           draggedMovieId === movie.id ? 'is-dragging' : ''
         }`}
-        draggable
-        onDragStart={(e) => {
-          setDraggedMovieId(movie.id);
-          e.dataTransfer.setData('text/plain', movie.id);
-          e.dataTransfer.effectAllowed = 'move';
-        }}
-        onDragEnd={() => {
-          setDraggedMovieId(null);
-          setDragOverZone(null);
+        onPointerDown={(e) => handleTilePointerDown(e, movie.id)}
+        onContextMenu={(e) => {
+          // Prevent Android/iOS long-press image menu from interrupting touch drag
+          e.preventDefault();
         }}
         onClick={(e) => {
           e.stopPropagation();
+          if (justDraggedRef.current) return;
           setSelectedPosterId((prev) => (prev === movie.id ? null : movie.id));
         }}
         title={`${movie.title} (${formatDateBR(movie.watchedDate)})${
@@ -326,45 +583,6 @@ export const TierListView: React.FC<TierListViewProps> = ({
           <span className="pool-current-grade" title={`Última nota salva: ${latest.grade}`}>
             {latest.grade}
           </span>
-        )}
-
-        {/* Quick grade picker popover on click (great for mobile & fast desktop ranking) */}
-        {isSelected && (
-          <div
-            className="quick-assign-popover"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="quick-assign-title">{movie.title}</div>
-            <div className="quick-assign-buttons">
-              {tiers.map((t) => (
-                <button
-                  key={t.grade}
-                  type="button"
-                  className={`quick-grade-btn ${currentGrade === t.grade ? 'active' : ''}`}
-                  style={{ '--tier-color': t.color } as React.CSSProperties}
-                  onClick={() => {
-                    moveMovieTo(movie.id, t.grade);
-                    setSelectedPosterId(null);
-                  }}
-                >
-                  {t.grade}
-                </button>
-              ))}
-              {currentGrade !== 'pool' && (
-                <button
-                  type="button"
-                  className="quick-grade-btn quick-grade-remove"
-                  title="Voltar para sem nota"
-                  onClick={() => {
-                    moveMovieTo(movie.id, 'pool');
-                    setSelectedPosterId(null);
-                  }}
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
-          </div>
         )}
       </div>
     );
@@ -576,20 +794,8 @@ export const TierListView: React.FC<TierListViewProps> = ({
           return (
             <div
               key={tier.grade}
+              data-drop-zone={tier.grade}
               className={`tier-row ${dragOverZone === tier.grade ? 'is-drag-over' : ''}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'move';
-                setDragOverZone(tier.grade);
-              }}
-              onDragLeave={() => setDragOverZone((prev) => (prev === tier.grade ? null : prev))}
-              onDrop={(e) => {
-                e.preventDefault();
-                const id = e.dataTransfer.getData('text/plain') || draggedMovieId;
-                if (id) moveMovieTo(id, tier.grade);
-                setDragOverZone(null);
-                setDraggedMovieId(null);
-              }}
             >
               {/* Tier Label Column */}
               <div
@@ -695,25 +901,15 @@ export const TierListView: React.FC<TierListViewProps> = ({
 
       {/* Unranked Movie Pool */}
       <div
+        data-drop-zone="pool"
         className={`tier-pool-section ${dragOverZone === 'pool' ? 'is-drag-over' : ''}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOverZone('pool');
-        }}
-        onDragLeave={() => setDragOverZone((prev) => (prev === 'pool' ? null : prev))}
-        onDrop={(e) => {
-          e.preventDefault();
-          const id = e.dataTransfer.getData('text/plain') || draggedMovieId;
-          if (id) moveMovieTo(id, 'pool');
-          setDragOverZone(null);
-          setDraggedMovieId(null);
-        }}
       >
         <div className="tier-pool-header">
           <div>
             <h3>Filmes para Rankear ({unrankedMovies.length})</h3>
             <p>
-              Arraste os pôsteres para as faixas acima ou <strong>clique em qualquer capa</strong> para escolher a nota rapidamente.
+              <strong>PC:</strong> arraste para as faixas (use o scroll ou encoste nas bordas para rolar).{' '}
+              <strong>Celular/Tablet:</strong> segure a capa para arrastar ou toque para escolher a nota.
             </p>
           </div>
         </div>
@@ -733,6 +929,82 @@ export const TierListView: React.FC<TierListViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Floating Drag Ghost (follows cursor/finger at 60fps without blocking scroll) */}
+      {draggedMovie && (
+        <div ref={ghostRef} className="drag-ghost-poster" aria-hidden="true">
+          <PosterImage
+            src={draggedMovie.posterUrl}
+            alt={draggedMovie.title}
+            className="tier-poster-img"
+          />
+          <div className="tier-poster-overlay">
+            <span className="tier-poster-name">{draggedMovie.title}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Quick-Assign Dock (works cleanly on PC, Tablet, and Mobile without clipping) */}
+      {selectedMovieForDock && !draggedMovie && (
+        <div
+          className="quick-assign-dock"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="quick-dock-movie">
+            <div className="quick-dock-thumb">
+              <PosterImage
+                src={selectedMovieForDock.movie.posterUrl}
+                alt={selectedMovieForDock.movie.title}
+              />
+            </div>
+            <div className="quick-dock-info">
+              <strong>{selectedMovieForDock.movie.title}</strong>
+              <span>Escolha a nota para este filme</span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn quick-dock-close"
+              aria-label="Fechar"
+              onClick={() => setSelectedPosterId(null)}
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div className="quick-dock-buttons">
+            {tiers.map((t) => (
+              <button
+                key={t.grade}
+                type="button"
+                className={`quick-dock-grade-btn ${
+                  selectedMovieForDock.currentGrade === t.grade ? 'active' : ''
+                }`}
+                style={{ '--tier-color': t.color } as React.CSSProperties}
+                onClick={() => {
+                  moveMovieTo(selectedMovieForDock.movie.id, t.grade);
+                  setSelectedPosterId(null);
+                }}
+              >
+                <span className="quick-dock-letter">{t.grade}</span>
+                <span className="quick-dock-label">{t.label}</span>
+              </button>
+            ))}
+            {selectedMovieForDock.currentGrade !== 'pool' && (
+              <button
+                type="button"
+                className="quick-dock-grade-btn quick-dock-remove-btn"
+                onClick={() => {
+                  moveMovieTo(selectedMovieForDock.movie.id, 'pool');
+                  setSelectedPosterId(null);
+                }}
+              >
+                <X size={15} />
+                <span>Remover</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
